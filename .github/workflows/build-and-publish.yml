@@ -1,0 +1,232 @@
+name: Build and Publish
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+      - release/**
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      loaders:
+        description: "Comma-separated loaders (e.g. fabric)"
+        type: string
+        required: false
+        default: "fabric"
+      publishers:
+        description: "Comma-separated publishers (e.g. modrinth,sourceforge)"
+        type: string
+        required: false
+        default: "modrinth"
+      publish_artifacts:
+        description: "Build and publish release artifacts"
+        type: boolean
+        required: true
+        default: true
+      update_metadata:
+        description: "Update publisher metadata"
+        type: boolean
+        required: true
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  resolve:
+    runs-on: ubuntu-24.04
+    outputs:
+      minecraft_version: ${{ steps.resolve.outputs.minecraft_version }}
+      mod_version: ${{ steps.resolve.outputs.mod_version }}
+      version_base: ${{ steps.resolve.outputs.version_base }}
+      loaders_csv: ${{ steps.resolve.outputs.loaders_csv }}
+      loaders_json: ${{ steps.resolve.outputs.loaders_json }}
+      publishers_csv: ${{ steps.resolve.outputs.publishers_csv }}
+      publishers_json: ${{ steps.resolve.outputs.publishers_json }}
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+      loader_version_json: ${{ steps.resolve.outputs.loader_version_json }}
+      loader_name_json: ${{ steps.resolve.outputs.loader_name_json }}
+      loader_dependencies_json: ${{ steps.resolve.outputs.loader_dependencies_json }}
+      should_publish: ${{ steps.resolve.outputs.should_publish }}
+      should_update_metadata: ${{ steps.resolve.outputs.should_update_metadata }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Resolve build metadata
+        id: resolve
+        shell: bash
+        run: |
+          set -euo pipefail
+          python bin/resolve_build_metadata.py >> "$GITHUB_OUTPUT"
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          RELEASE_TARGET_COMMITISH: ${{ github.event.release.target_commitish }}
+          RELEASE_TAG_NAME: ${{ github.event.release.tag_name }}
+          RELEASE_NAME: ${{ github.event.release.name }}
+          INPUT_LOADERS: ${{ inputs.loaders }}
+          INPUT_PUBLISHERS: ${{ inputs.publishers }}
+          INPUT_PUBLISH_ARTIFACTS: ${{ inputs.publish_artifacts }}
+          INPUT_UPDATE_METADATA: ${{ inputs.update_metadata }}
+
+  build:
+    runs-on: ubuntu-24.04
+    needs: resolve
+    strategy:
+      fail-fast: false
+      matrix:
+        loader: ${{ fromJson(needs.resolve.outputs.loaders_json) }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Validate Gradle wrapper
+        uses: gradle/actions/wrapper-validation@v6
+
+      - name: Set up JDK
+        uses: actions/setup-java@v5
+        with:
+          java-version: '25'
+          distribution: 'microsoft'
+
+      - name: Make Gradle wrapper executable
+        run: chmod +x ./gradlew
+
+      - name: Build selected loader
+        run: ./gradlew :${{ matrix.loader }}:build -Penabled_loaders=${{ matrix.loader }}
+
+      - name: Print GameTest logs
+        if: failure()
+        shell: bash
+        run: |
+          find . -path "*/build/gametest/*" -type f -maxdepth 6 -print -exec tail -n 200 {} \; || true
+          find . -path "*/build/reports/*" -type f -maxdepth 8 -print || true
+
+      - name: Store test reports
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reports-${{ matrix.loader }}
+          path: |
+            **/build/reports/
+            **/build/test-results/
+            **/build/gametest/
+
+      - name: Capture loader artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-${{ matrix.loader }}
+          path: ${{ matrix.loader }}/build/libs/*.jar
+          if-no-files-found: error
+
+  publish:
+    runs-on: ubuntu-24.04
+    needs: [resolve, build]
+    if: needs.resolve.outputs.should_publish == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        publisher: ${{ fromJson(needs.resolve.outputs.publishers_json) }}
+        loader: ${{ fromJson(needs.resolve.outputs.loaders_json) }}
+
+    steps:
+      - name: Download loader artifact
+        uses: actions/download-artifact@v5
+        with:
+          name: build-${{ matrix.loader }}
+          path: artifacts/${{ matrix.loader }}
+
+      - name: Compute publish metadata
+        id: publish_meta
+        shell: bash
+        env:
+          MATRIX_LOADER: ${{ matrix.loader }}
+          LOADER_VERSION_JSON: ${{ needs.resolve.outputs.loader_version_json }}
+          LOADER_NAME_JSON: ${{ needs.resolve.outputs.loader_name_json }}
+          LOADER_DEPENDENCIES_JSON: ${{ needs.resolve.outputs.loader_dependencies_json }}
+        run: |
+          set -euo pipefail
+
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          import os
+
+          loader = os.environ["MATRIX_LOADER"]
+          version_map = json.loads(os.environ["LOADER_VERSION_JSON"])
+          name_map = json.loads(os.environ["LOADER_NAME_JSON"])
+          dependencies_map = json.loads(os.environ["LOADER_DEPENDENCIES_JSON"])
+
+          print(f"version_name={version_map[loader]}")
+          print(f"display_name={name_map[loader]}")
+          print("dependencies<<__EOF__")
+          print(dependencies_map.get(loader, ""))
+          print("__EOF__")
+          PY
+
+      - name: Publish to Modrinth
+        if: matrix.publisher == 'modrinth'
+        uses: Kir-Antipov/mc-publish@v3.3
+        with:
+          modrinth-id: zlKk8V6R
+          modrinth-token: ${{ secrets.MODRINTH_TOKEN }}
+          files: |
+            artifacts/${{ matrix.loader }}/!(*-sources).jar
+          version: ${{ steps.publish_meta.outputs.version_name }}
+          name: ${{ steps.publish_meta.outputs.display_name }}
+          version-type: release
+          changelog: ${{ github.event_name == 'release' && github.event.release.body || '' }}
+          loaders: ${{ matrix.loader }}
+          game-versions: ${{ needs.resolve.outputs.minecraft_version }}
+          dependencies: ${{ steps.publish_meta.outputs.dependencies }}
+
+      - name: Placeholder for SourceForge publishing
+        if: matrix.publisher == 'sourceforge'
+        shell: bash
+        run: |
+          echo "SourceForge publishing not implemented yet."
+          echo "Publisher abstraction is in place and this branch of the matrix is reserved."
+
+      - name: Upload to GitHub Release
+        if: github.event_name == 'release'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/${{ matrix.loader }}/*.jar
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  update-metadata:
+    runs-on: ubuntu-24.04
+    needs: [resolve, build]
+    if: needs.resolve.outputs.should_update_metadata == 'true'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Update Modrinth project description from README
+        env:
+          MODRINTH_TOKEN: ${{ secrets.MODRINTH_TOKEN }}
+        run: |
+          python bin/build_modrinth_body.py > body.json
+
+          curl --fail-with-body \
+            -X PATCH \
+            -H "Authorization: $MODRINTH_TOKEN" \
+            -H "Content-Type: application/json" \
+            --data @body.json \
+            "https://api.modrinth.com/v2/project/dispenser-breeding"
+
+      - name: Update Modrinth project icon
+        env:
+          MODRINTH_TOKEN: ${{ secrets.MODRINTH_TOKEN }}
+        run: |
+          curl --fail-with-body \
+            -X PATCH \
+            -H "Authorization: $MODRINTH_TOKEN" \
+            -H "Content-Type: image/png" \
+            --data-binary @common/src/main/resources/assets/dispenserbreeding/icon-256.png \
+            "https://api.modrinth.com/v2/project/dispenser-breeding/icon?ext=png"
