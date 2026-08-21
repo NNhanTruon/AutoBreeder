@@ -1,0 +1,10 @@
+{
+  "enabled": true,
+  "scan_radius": 3,
+  "partner_radius": 8,
+  "scan_interval_ticks": 10,
+  "cooldown_ticks": 6000,
+  "container_cache_ticks": 20,
+  "max_pairs_per_cycle": 4,
+  "debug": false
+}

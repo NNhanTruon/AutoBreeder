@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "autobreeder",
+  "version": "${version}",
+  "name": "Auto Breeder – Chest Feed System",
+  "description": "Server-side automatic animal breeding using food stored in nearby containers.",
+  "authors": ["AutoBreeder"],
+  "license": "MIT",
+  "environment": "*",
+  "entrypoints": {
+    "main": [
+      "com.autobreeder.AutoBreederMod"
+    ]
+  },
+  "depends": {
+    "fabricloader": ">=0.19.3",
+    "minecraft": "~26.2",
+    "java": ">=25",
+    "fabric-api": "*"
+  }
+}
